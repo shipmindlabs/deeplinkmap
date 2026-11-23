@@ -13,6 +13,7 @@ export {
   type Match,
   type ParamKind,
   type ParamSpec,
+  type RateLimit,
   type Refusal,
   type Resolution,
   type Route,

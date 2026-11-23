@@ -58,6 +58,18 @@ export type ParamSpec = {
   readonly secret?: boolean;
 };
 
+/**
+ * How often a route may be tried at all. A route is as reachable as the links
+ * anybody can send to it, and a per-link check has no notion of a run: a token
+ * guessed on the thousandth attempt is still guessed.
+ */
+export type RateLimit = {
+  /** How many links the route takes within the window. */
+  readonly max: number;
+  /** The window the count is taken over, in milliseconds. */
+  readonly withinMs: number;
+};
+
 export type Route<Name extends string = string> = {
   readonly name: Name;
   /** A path with :placeholders, e.g. "/order/:id". */
@@ -73,6 +85,11 @@ export type Route<Name extends string = string> = {
    * itself defaults to universal links only.
    */
   readonly accepts?: readonly LinkForm[];
+  /**
+   * How often this route may be tried. Without one it takes every link that
+   * arrives, however many of them there are.
+   */
+  readonly limit?: RateLimit;
 };
 
 export type Match<Name extends string = string> = {
@@ -94,7 +111,8 @@ export type Refusal = {
     | "unknown-scheme"
     | "form-not-accepted"
     | "no-route"
-    | "bad-parameter";
+    | "bad-parameter"
+    | "rate-limited";
   readonly detail: string;
   readonly url: string;
 };
@@ -188,6 +206,8 @@ export class Router<Name extends string = string> {
   #audit: Audit<Name> | null;
   #hides: boolean;
   #now: () => Date;
+  /** When each limited route was last tried, within its window. */
+  #attempts = new Map<Name, number[]>();
 
   constructor(routes: readonly Route<Name>[], options: RouterOptions<Name> = {}) {
     this.#hosts = (options.hosts ?? []).map(compileHost);
@@ -239,6 +259,8 @@ export class Router<Name extends string = string> {
         if (parameter.secret) secretQuery.add(key);
       }
 
+      if (route.limit) limited(route.name, route.limit);
+
       const accepts = route.accepts ? accepted(route.accepts, `route "${route.name}"`) : fallback;
       const shut = unreachable(accepts, this.#hosts, this.#schemes, this.#allowInsecure);
       if (shut) throw new InvalidRoute(`route "${route.name}" can never open: ${shut}`);
@@ -271,9 +293,9 @@ export class Router<Name extends string = string> {
    * passes on. It is recorded and never routed on.
    */
   resolve(url: string, source: LinkSource | null = null): Resolution<Name> {
-    const resolution = this.#decide(url);
+    const at = this.#now();
+    const resolution = this.#decide(url, at);
     if (this.#audit) {
-      const at = this.#now();
       // The event carries the link and the parameters as the record may hold
       // them, which is masked wherever a route declared a value secret.
       report(
@@ -451,7 +473,33 @@ export class Router<Name extends string = string> {
     return `${form === "insecure" ? "http" : "https"}://${exact.host}/`;
   }
 
-  #decide(url: string): Resolution<Name> {
+  /**
+   * Whether this route still has room for a link, counting the link when it
+   * does.
+   *
+   * A link refused for the limit is not itself counted. Counting it would let
+   * anybody able to send links hold the window full and keep the route shut
+   * for everyone else, which turns a brake on guessing into a way to close a
+   * door.
+   */
+  #within(name: Name, limit: RateLimit, at: Date): boolean {
+    const now = at.getTime();
+    const kept = (this.#attempts.get(name) ?? []).filter((time) => {
+      const elapsed = now - time;
+      // A clock that moved backwards — a timezone trip, an NTP correction —
+      // would otherwise hold the window full until the correction has passed.
+      return elapsed >= 0 && elapsed <= limit.withinMs;
+    });
+    if (kept.length >= limit.max) {
+      this.#attempts.set(name, kept);
+      return false;
+    }
+    kept.push(now);
+    this.#attempts.set(name, kept);
+    return true;
+  }
+
+  #decide(url: string, at: Date): Resolution<Name> {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -496,6 +544,18 @@ export class Router<Name extends string = string> {
     for (const { route, accepts, secrets, secretQuery } of this.#entries) {
       const captured = capture(route.pattern, path);
       if (!captured) continue;
+
+      // What is counted is the link addressed at this route, before its door or
+      // its parameters are looked at. Guessing a token is attempts that fail,
+      // so a limit counting only the links that opened something would count
+      // nothing at all.
+      if (route.limit && !this.#within(route.name, route.limit, at)) {
+        return refuse(
+          "rate-limited",
+          `route "${route.name}" takes ${route.limit.max} links every ${route.limit.withinMs}ms`,
+          shown,
+        );
+      }
 
       // The door is part of the decision. A universal link was checked against
       // a host this app owns; a custom scheme is a namespace any installed app
@@ -645,6 +705,25 @@ function accepted(forms: readonly LinkForm[], where: string): ReadonlySet<LinkFo
     }
   }
   return new Set(forms);
+}
+
+/**
+ * A limit that could never take a link — a count below one, a window of zero —
+ * describes a route that is shut rather than one that is slowed, and a window
+ * with no end never lets go of an attempt. Saying so when the table is built
+ * beats a route that stops answering in the field.
+ */
+function limited(route: string, limit: RateLimit): void {
+  const fail = (detail: string): never => {
+    throw new InvalidRoute(`route "${route}" limit ${detail}`);
+  };
+
+  if (!Number.isInteger(limit.max) || limit.max < 1) {
+    fail(`has max ${limit.max}, which is not a number of links it can take`);
+  }
+  if (!Number.isFinite(limit.withinMs) || limit.withinMs < 1) {
+    fail(`has withinMs ${limit.withinMs}, which is not a window to count over`);
+  }
 }
 
 /**
