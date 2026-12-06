@@ -7,8 +7,9 @@
  * somebody probing the app with links it does not own, and a `bad-parameter`
  * on a route that worked last week is a link generator that drifted.
  *
- * The hook is set on the `Router`, where a link is accepted or refused, and
- * `LinkIntake` reports the deliveries it drops to that same hook, so one log
+ * The hook is set on the `Router`, where a link is accepted or refused,
+ * `LinkIntake` reports the deliveries it drops to that same hook, and
+ * `PendingLink` reports the links it parks, replays and drops — so one log
  * holds every decision rather than the ones that happened to go one way.
  *
  * What a route declared `secret` never reaches an event: the link is reported
@@ -20,6 +21,9 @@ import type { Match, Refusal } from "./routes.ts";
 
 /** The door a link came through: the cold start, or a running app. */
 export type LinkSource = "cold" | "warm";
+
+/** Why a parked link was let go without ever being replayed. */
+export type DropReason = "expired" | "replaced" | "cleared";
 
 export type AuditEvent<Name extends string = string> =
   | {
@@ -44,6 +48,28 @@ export type AuditEvent<Name extends string = string> =
       readonly at: Date;
       readonly url: string;
       readonly source: LinkSource;
+    }
+  | {
+      /** A link parked until the app could go there, and the moment it did. */
+      readonly decision: "held" | "resumed";
+      readonly at: Date;
+      readonly url: string;
+      /** Nothing delivered a parked link: it had already arrived and been accepted. */
+      readonly source: null;
+      /**
+       * The route the parked link named. A hold carries a match, not the table
+       * that knows which of its values is secret, so no parameters travel with
+       * it — only the link the table had already masked.
+       */
+      readonly route: Name;
+    }
+  | {
+      readonly decision: "dropped";
+      readonly at: Date;
+      readonly url: string;
+      readonly source: null;
+      readonly route: Name;
+      readonly reason: DropReason;
     };
 
 /** Where decisions go: a logger, a counter, a security event stream. */

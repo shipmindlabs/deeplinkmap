@@ -24,4 +24,4 @@ export { InvalidHold, PendingLink, type PendingOptions } from "./pending.ts";
 
 export { InvalidIntake, LinkIntake, type Delivery, type IntakeOptions } from "./intake.ts";
 
-export { type Audit, type AuditEvent, type LinkSource } from "./audit.ts";
+export { type Audit, type AuditEvent, type DropReason, type LinkSource } from "./audit.ts";
