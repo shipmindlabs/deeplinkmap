@@ -9,6 +9,13 @@
  * Both are the same shape: hold the destination, replay it when the app can
  * actually go there — once, and only while it is still what the person meant.
  *
+ * Whoever is there when a hold is replayed is not necessarily whoever the link
+ * was for. A login can produce a second account, and an expired session can
+ * come back as a different one; the destination parked for the first opens
+ * under the second, which is the same screen with somebody else's session
+ * behind it. So a hold may name the session it belongs to, and a destination
+ * held for one session is dropped rather than opened under another.
+ *
  * Parking a link is a decision like accepting or refusing one, and the parked
  * links nobody ever replays are the half nothing else records: a run of holds
  * that expire is a login flow nobody finishes. So the queue reports to the
@@ -34,8 +41,15 @@ export class InvalidHold extends Error {}
 
 const DEFAULT_EXPIRES_AFTER_MS = 10 * 60_000;
 
+type Held<Name extends string> = {
+  readonly match: Match<Name>;
+  /** Who the link was for, as the app names a session, or nobody in particular. */
+  readonly audience: string | null;
+  readonly at: number;
+};
+
 export class PendingLink<Name extends string = string> {
-  #held: { match: Match<Name>; at: number } | null = null;
+  #held: Held<Name> | null = null;
   #expiresAfterMs: number;
   #audit: Audit<Name> | null;
   #now: () => Date;
@@ -59,32 +73,51 @@ export class PendingLink<Name extends string = string> {
     return this.#fresh(this.#now()) !== null;
   }
 
-  /** Hold a destination. A newer link replaces an older one. */
-  hold(match: Match<Name>): void {
+  /**
+   * Hold a destination. A newer link replaces an older one.
+   *
+   * `audience` is whoever the link was for — a user id, an account, whatever
+   * the app calls a session. Only that session takes it back. A hold nobody
+   * named is for whoever is there, which is what a link parked before the
+   * navigator mounted is: nothing knew who was about to arrive.
+   */
+  hold(match: Match<Name>, audience: string | null = null): void {
     const at = this.#now();
     const replaced = this.#fresh(at);
-    if (replaced) this.#drop(replaced, "replaced", at);
-    this.#held = { match, at: at.getTime() };
+    if (replaced) this.#drop(replaced.match, "replaced", at);
+    this.#held = { match, audience, at: at.getTime() };
     this.#report({ decision: "held", at, url: match.url, source: null, route: match.name });
   }
 
   /**
-   * Take the held destination, if there is a fresh one.
+   * Take the held destination, if there is a fresh one and it was held for
+   * this session.
    *
    * The hold is released before the destination is handed back, so a link is
    * applied once: a second call, a remounted screen, a login that fires twice
-   * get nothing. Links expire because a link acted on twenty minutes late is a
-   * surprise: the person tapped it, waited, gave up, and started using the app
-   * for something else. Navigating them away then is worse than dropping it.
+   * get nothing. It is released on a mismatch too — a destination meant for
+   * somebody else is not kept in memory in case they turn up, which is the
+   * same reason a hold expires at all. Links expire because a link acted on
+   * twenty minutes late is a surprise: the person tapped it, waited, gave up,
+   * and started using the app for something else.
    */
-  take(): Match<Name> | null {
+  take(audience: string | null = null): Match<Name> | null {
     const at = this.#now();
-    const match = this.#fresh(at);
+    const held = this.#fresh(at);
     this.#held = null;
-    if (match) {
-      this.#report({ decision: "resumed", at, url: match.url, source: null, route: match.name });
+    if (!held) return null;
+    if (held.audience !== null && held.audience !== audience) {
+      this.#drop(held.match, "mismatched", at);
+      return null;
     }
-    return match;
+    this.#report({
+      decision: "resumed",
+      at,
+      url: held.match.url,
+      source: null,
+      route: held.match.name,
+    });
+    return held.match;
   }
 
   /** Drop whatever is held — signing out, or a destination gone stale. */
@@ -92,7 +125,7 @@ export class PendingLink<Name extends string = string> {
     const at = this.#now();
     const held = this.#fresh(at);
     this.#held = null;
-    if (held) this.#drop(held, "cleared", at);
+    if (held) this.#drop(held.match, "cleared", at);
   }
 
   /**
@@ -101,7 +134,7 @@ export class PendingLink<Name extends string = string> {
    * Nothing ticks here, so a hold that expires is noticed — and written down —
    * the next time the queue is looked at.
    */
-  #fresh(at: Date): Match<Name> | null {
+  #fresh(at: Date): Held<Name> | null {
     if (!this.#held) return null;
     const elapsed = at.getTime() - this.#held.at;
     // A clock that moved backwards — a timezone trip, an NTP correction —
@@ -112,7 +145,7 @@ export class PendingLink<Name extends string = string> {
       this.#drop(match, "expired", at);
       return null;
     }
-    return this.#held.match;
+    return this.#held;
   }
 
   #drop(match: Match<Name>, reason: DropReason, at: Date): void {

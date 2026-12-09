@@ -98,7 +98,32 @@ a hostname belongs, a route open to no door at all — throws when the router is
 built.
 
 Refusal reasons: `unparseable`, `insecure-scheme`, `foreign-host`,
-`unknown-scheme`, `form-not-accepted`, `no-route`, `bad-parameter`.
+`unknown-scheme`, `form-not-accepted`, `no-route`, `bad-parameter`,
+`rate-limited`.
+
+## How often a route may be tried
+
+A route is as reachable as the links anybody can send to it, and a per-link
+check has no notion of a run: a token guessed on the thousandth attempt is
+still guessed. A route can say how many links it takes within a window.
+
+```ts
+{
+  name: "reset",
+  pattern: "/reset/:token",
+  params: { token: { kind: "uuid", secret: true } },
+  limit: { max: 3, withinMs: 60_000 },
+}
+```
+
+What is counted is the link addressed at that route, before its door or its
+parameters are looked at, because guessing a token is attempts that fail. A link
+refused for the limit is not itself counted: counting it would let anybody able
+to send links hold the window full and keep the route shut for everyone else,
+which turns a brake on guessing into a way to close a door. A repeat the intake
+drops never reaches the table, so a link tapped twice spends one attempt. A
+limit that could never take a link — a count below one, a window of zero or of
+no end — throws `InvalidRoute` when the table is built.
 
 ## Kinds and constraints
 
@@ -241,8 +266,10 @@ the same screen.
 Usually a refused link leaves no trace, so an app being probed with links to
 hosts it does not own looks exactly like one nobody is sending anything to. The
 `audit` hook on the router is called with every decision the table makes, and
-`LinkIntake` reports the repeats it drops to that same hook, so one log holds
-every decision rather than only the ones that happened to go one way.
+`LinkIntake` reports the repeats it drops to that same hook. `PendingLink`
+reports the links it parks, replays and drops when it is handed the same hook —
+`new PendingLink({ audit: router.audit })` — so one log holds every decision
+rather than only the ones that happened to go one way.
 
 ```ts
 const router = new Router(routes, {
@@ -257,11 +284,13 @@ const router = new Router(routes, {
 
 | | |
 |---|---|
-| `decision` | `accepted`, `refused` or `duplicate` |
+| `decision` | `accepted`, `refused`, `duplicate`, `held`, `resumed` or `dropped` |
 | `url` | the link, with every secret value masked |
-| `source` | `cold`, `warm`, or `null` when the router was asked directly |
+| `source` | `cold`, `warm`, or `null` when the router was asked directly or the link was already parked |
 | `match` | on `accepted`: the route, its validated parameters — masked too — and the door |
 | `refusal` | on `refused`: the reason and its detail |
+| `route` | on `held`, `resumed` and `dropped`: the route the parked link named |
+| `reason` | on `dropped`: `expired`, `replaced`, `cleared` or `mismatched` |
 | `at` | when the decision was made |
 
 The refusals are the interesting half. A run of `foreign-host` is somebody
@@ -320,8 +349,8 @@ newer link replaces an older one.
 
 | | |
 |---|---|
-| `hold(match)` | park a destination, replacing whatever was parked |
-| `take()` | the destination once, or `null` — never the same one twice |
+| `hold(match, audience?)` | park a destination, replacing whatever was parked |
+| `take(audience?)` | the destination once, or `null` — never the same one twice |
 | `waiting` | whether a fresh destination is still parked |
 | `clear()` | drop it |
 | `expiresAfterMs` | how long a hold lasts, ten minutes by default |
@@ -330,6 +359,35 @@ Held links expire, because a link acted on twenty minutes late navigates someone
 away from whatever they started doing instead — and an expired hold is dropped
 rather than kept out of sight. A lifetime that could never do that, zero or
 endless, throws `InvalidHold`.
+
+## The session a hold was for
+
+A hold survives a login, and the login does not have to produce the session the
+link was for. An app re-authenticating an expired session, or parking a link
+while somebody signs into a second account, replays into whatever session came
+back — and an order parked for one account opens under another, which is the
+right screen with the wrong session behind it.
+
+Where the app knows who the link was for, the hold can say so. `audience` is
+whatever the app calls a session — a user id, an account — and only that session
+takes the destination back.
+
+```ts
+pending.hold(match, session.userId);   // held for this account
+
+pending.take(session.userId);          // the destination
+pending.take(other.userId);            // null, and the hold is gone
+```
+
+The hold is released either way: a destination meant for somebody else is not
+kept in memory in case they turn up, which is the same reason a hold expires at
+all. The drop is reported like every other decision, with the reason
+`mismatched`.
+
+A hold nobody named is for whoever is there, because a link parked before the
+navigator mounted was parked when nothing knew who was about to arrive. A hold
+that does name a session is only ever handed to it, so an app that names its
+holds names its replays too.
 
 ## Wiring it to React Navigation
 
@@ -416,12 +474,16 @@ keeps nothing, batches nothing and writes nowhere.
 the app is killed before signing in. What the intake remembers lives there too,
 which is all a repeat-within-seconds window needs.
 
+**Not a session.** A hold can name the session it was for and decline to open
+under another, but whether that name is still signed in is the app's own
+question.
+
 ## Status
 
 | | |
 |---|---|
-| Implemented | typed path parameters with four kinds, length bounds, numeric ranges and value sets, allow-listed query parameters, host allow-list with single-label wildcards, https by default with http as its own opt-in link form, per-route link-form policy, refusal reasons, build-time checking of the table and the allow-lists, single-use pending links with a checked lifetime, one intake for cold starts and `url` events with a repeat window, an audit hook carrying every decision — accepted, refused, or dropped as a repeat — secret parameters masked in every record of one, and outbound links built from the table that reads them |
-| Not yet | optional and wildcard segments, per-route rate limiting, a React hook wrapping `Linking` |
+| Implemented | typed path parameters with four kinds, length bounds, numeric ranges and value sets, allow-listed query parameters, host allow-list with single-label wildcards, https by default with http as its own opt-in link form, per-route link-form policy, per-route rate limiting over a counted window, refusal reasons, build-time checking of the table and the allow-lists, single-use pending links with a checked lifetime and an optional session they are held for, one intake for cold starts and `url` events with a repeat window, an audit hook carrying every decision — accepted, refused, dropped as a repeat, held, resumed or let go — secret parameters masked in every record of one, and outbound links built from the table that reads them |
+| Not yet | optional and wildcard segments, a React hook wrapping `Linking` |
 
 ## Development
 

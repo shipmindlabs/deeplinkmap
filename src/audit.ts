@@ -22,8 +22,11 @@ import type { Match, Refusal } from "./routes.ts";
 /** The door a link came through: the cold start, or a running app. */
 export type LinkSource = "cold" | "warm";
 
-/** Why a parked link was let go without ever being replayed. */
-export type DropReason = "expired" | "replaced" | "cleared";
+/**
+ * Why a parked link was let go without ever being replayed. `mismatched` is a
+ * destination offered to a session it was not held for.
+ */
+export type DropReason = "expired" | "replaced" | "cleared" | "mismatched";
 
 export type AuditEvent<Name extends string = string> =
   | {
